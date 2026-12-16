@@ -141,7 +141,7 @@ export const en = {
   apiConfigDefaultName: 'Configuration {count}',
   apiConfigBaseUrl: 'API address',
   apiConfigBaseUrlHint:
-    'Enter the service root URL, optionally ending in /v1, e.g. https://api.deepseek.com',
+    'Enter the service root URL, optionally ending in /v1. Supports DeepSeek and Anthropic-compatible APIs, e.g. https://api.deepseek.com',
   apiConfigKeyKeep: 'Leave blank to keep the current key',
   apiConfigModel: 'Model',
   apiConfigModelHint: 'Choose a fetched model or enter a model ID manually.',
@@ -153,6 +153,9 @@ export const en = {
   apiConfigModelsFetchFailed: 'Failed to fetch models: {message}',
   apiConfigSelectFetchedModel: 'Choose a fetched model',
   apiModelsInvalidResponse: 'The model list format is not recognized.',
+  apiInvalidResponse: 'Unexpected response format from the API.',
+  apiHtmlResponse:
+    'The API returned an HTML page (HTTP {status}). Check the API address and whether the service supports the Anthropic API.',
   modelSelect: 'Model',
   apiConfigActive: 'In use',
   apiConfigEdit: 'Edit configuration',

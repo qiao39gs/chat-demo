@@ -132,7 +132,8 @@ export const zh = {
   apiConfigNamePlaceholder: '例如：工作账号',
   apiConfigDefaultName: '配置 {count}',
   apiConfigBaseUrl: 'API 地址',
-  apiConfigBaseUrlHint: '填写服务根地址，可带 /v1；例如 https://api.deepseek.com',
+  apiConfigBaseUrlHint:
+    '填写服务根地址，可带 /v1；支持 DeepSeek 与 Anthropic 兼容接口，例如 https://api.deepseek.com',
   apiConfigKeyKeep: '留空则保持不变',
   apiConfigModel: '模型',
   apiConfigModelHint: '可从获取到的模型中选择，也可以直接输入模型 ID',
@@ -144,6 +145,9 @@ export const zh = {
   apiConfigModelsFetchFailed: '获取模型失败：{message}',
   apiConfigSelectFetchedModel: '选择已获取的模型',
   apiModelsInvalidResponse: '模型列表格式无法识别',
+  apiInvalidResponse: '接口响应格式异常',
+  apiHtmlResponse:
+    '接口返回了 HTML 页面（HTTP {status}），请检查 API 地址是否正确或该服务是否兼容 Anthropic 接口',
   modelSelect: '模型',
   apiConfigActive: '使用中',
   apiConfigEdit: '编辑配置',

@@ -1,5 +1,5 @@
 import { translate, type TranslationMessage } from '../../i18n/index.js'
-import { apiUrl, type ApiConnection } from './config.js'
+import { apiUrl, normalizeApiBaseUrl, type ApiConnection } from './config.js'
 import { readMessageEvent } from './parseEvent.js'
 import { readServerSentEvents } from './sse.js'
 import type {
@@ -13,6 +13,53 @@ import type {
 
 /** 引用 Files API 上传的图片、调用 Anthropic 兼容 Files API 时必须携带 */
 const FILES_BETA = 'files-api-2025-04-14'
+/** 标准 Anthropic 兼容接口要求的版本头 */
+const ANTHROPIC_VERSION = '2023-06-01'
+/** 标准 Anthropic 接口默认输出上限与思考预算（max_tokens 必须大于 budget_tokens） */
+const ANTHROPIC_MAX_TOKENS = 8192
+const ANTHROPIC_THINKING_BUDGET = 2048
+
+/**
+ * 接口风格：
+ * - deepseek：DeepSeek 扩展接口，/anthropic/v1/...，支持 safety_check、latest_reminder、deepseek_* 工具等；
+ * - anthropic：标准 Anthropic 兼容接口，/v1/...，如第三方网关或 Anthropic 官方接口。
+ */
+type ApiStyle = 'deepseek' | 'anthropic'
+
+const API_STYLES: readonly ApiStyle[] = ['deepseek', 'anthropic']
+
+const API_ENDPOINTS: Record<ApiStyle, { models: string; messages: string; files: string }> = {
+  deepseek: {
+    models: '/models',
+    messages: '/anthropic/v1/messages',
+    files: '/anthropic/v1/files',
+  },
+  anthropic: {
+    models: '/v1/models',
+    messages: '/v1/messages',
+    files: '/v1/files',
+  },
+}
+
+/** 记录每个 API 地址实际可用的接口风格，后续请求优先使用；失败时再尝试另一种风格 */
+const apiStyleCache = new Map<string, ApiStyle>()
+
+const styleOrder = (baseUrl: string): ApiStyle[] => {
+  const cached = apiStyleCache.get(normalizeApiBaseUrl(baseUrl))
+  return cached ? [cached, ...API_STYLES.filter((style) => style !== cached)] : [...API_STYLES]
+}
+
+const rememberApiStyle = (baseUrl: string, style: ApiStyle) => {
+  apiStyleCache.set(normalizeApiBaseUrl(baseUrl), style)
+}
+
+/** 路径不存在或返回了非协议响应时，换另一种接口风格再试 */
+const isEndpointFallback = (error: unknown): boolean =>
+  error instanceof ApiError &&
+  (error.status === 404 ||
+    error.status === 405 ||
+    (error.kind === 'protocol' &&
+      (error.status === undefined || (error.status >= 200 && error.status < 300))))
 
 export type ApiErrorKind =
   /** 非 2xx 响应 */
@@ -46,12 +93,22 @@ const isErrorBody = (value: unknown): value is ApiErrorBody =>
   'error' in value &&
   typeof (value as ApiErrorBody).error?.message === 'string'
 
+const looksLikeHtml = (text: string, contentType: string | null) =>
+  /text\/html/i.test(contentType ?? '') || /^\s*(?:<!doctype\s+html|<html[\s>])/i.test(text)
+
 const readErrorResponse = async (
   response: Response,
   kind: 'http' | 'protocol' = 'http',
   fallback = response.statusText
 ): Promise<ApiError> => {
   const text = await response.text().catch(() => '')
+  if (looksLikeHtml(text, response.headers.get('Content-Type'))) {
+    return new ApiError(
+      kind,
+      { key: 'apiHtmlResponse', params: { status: response.status } },
+      response.status
+    )
+  }
   let message = text || fallback
   try {
     const body: unknown = JSON.parse(text)
@@ -62,6 +119,25 @@ const readErrorResponse = async (
     // 非 JSON 响应体直接展示原文
   }
   return new ApiError(kind, message, response.status)
+}
+
+/** 读取期望为 JSON 的响应；HTML 页面通常意味着地址或接口风格不匹配 */
+const readJsonResponse = async (
+  response: Response,
+  invalid: TranslationMessage
+): Promise<unknown> => {
+  const text = await response.text().catch(() => '')
+  try {
+    return JSON.parse(text)
+  } catch {
+    if (looksLikeHtml(text, response.headers.get('Content-Type'))) {
+      throw new ApiError('protocol', {
+        key: 'apiHtmlResponse',
+        params: { status: response.status },
+      })
+    }
+    throw new ApiError('protocol', invalid)
+  }
 }
 
 export const request = async (url: string, init: RequestInit): Promise<Response> => {
@@ -80,24 +156,26 @@ export const request = async (url: string, init: RequestInit): Promise<Response>
   return response
 }
 
-const anthropicHeaders = (apiKey: string, beta: boolean): Record<string, string> => ({
-  // DeepSeek 兼容接口的鉴权方式，也可使用 Authorization: Bearer。
+const anthropicHeaders = (
+  apiKey: string,
+  beta: boolean,
+  style: ApiStyle = 'deepseek'
+): Record<string, string> => ({
+  // DeepSeek 兼容接口与标准 Anthropic 接口均使用 x-api-key 鉴权。
   'x-api-key': apiKey,
+  ...(style === 'anthropic' ? { 'anthropic-version': ANTHROPIC_VERSION } : {}),
   // Files API 和通过 file_id 引用图片时必传；纯文本聊天无需携带。
   ...(beta ? { 'anthropic-beta': FILES_BETA } : {}),
 })
 
-/** 用 GET /models 校验 API 地址与 Key（不产生费用） */
-export const verifyApiConnection = async (
-  connection: ApiConnection,
-  signal?: AbortSignal
-): Promise<void> => {
-  await request(apiUrl(connection.baseUrl, '/models'), {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${connection.apiKey}` },
-    signal,
-  })
-}
+const modelRequestHeaders = (style: ApiStyle, apiKey: string): Record<string, string> =>
+  style === 'anthropic'
+    ? {
+        // 兼容只认 Authorization 的网关，也兼容要求 x-api-key + anthropic-version 的 Anthropic 接口
+        Authorization: `Bearer ${apiKey}`,
+        ...anthropicHeaders(apiKey, false, style),
+      }
+    : { Authorization: `Bearer ${apiKey}` }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -144,32 +222,51 @@ const parseModels = (body: unknown): ApiModel[] | null => {
   return models
 }
 
-/** 获取当前 API 服务可用的模型列表；响应格式无法识别时按协议错误处理。 */
+/** 获取当前 API 服务可用的模型列表；同时识别 DeepSeek 与标准 Anthropic 兼容接口。 */
 export const fetchModels = async (
   connection: ApiConnection,
   signal?: AbortSignal
 ): Promise<ApiModel[]> => {
-  const response = await request(apiUrl(connection.baseUrl, '/models'), {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${connection.apiKey}` },
-    signal,
-  })
-  let body: unknown
-  try {
-    body = await response.json()
-  } catch {
-    throw new ApiError('protocol', { key: 'apiModelsInvalidResponse' })
+  const styles = styleOrder(connection.baseUrl)
+  let lastError: unknown
+  for (const [index, style] of styles.entries()) {
+    try {
+      const response = await request(apiUrl(connection.baseUrl, API_ENDPOINTS[style].models), {
+        method: 'GET',
+        headers: modelRequestHeaders(style, connection.apiKey),
+        signal,
+      })
+      const body = await readJsonResponse(response, { key: 'apiModelsInvalidResponse' })
+      const models = parseModels(body)
+      if (!models) {
+        throw new ApiError('protocol', { key: 'apiModelsInvalidResponse' })
+      }
+      rememberApiStyle(connection.baseUrl, style)
+      return models
+    } catch (error) {
+      if (signal?.aborted) {
+        throw error
+      }
+      lastError = error
+      if (!isEndpointFallback(error) || index === styles.length - 1) {
+        throw error
+      }
+    }
   }
-  const models = parseModels(body)
-  if (!models) {
-    throw new ApiError('protocol', { key: 'apiModelsInvalidResponse' })
-  }
-  return models
+  throw lastError ?? new ApiError('protocol', { key: 'apiModelsInvalidResponse' })
+}
+
+/** 用模型列表接口校验 API 地址与 Key（不产生费用），并识别接口风格 */
+export const verifyApiConnection = async (
+  connection: ApiConnection,
+  signal?: AbortSignal
+): Promise<void> => {
+  await fetchModels(connection, signal)
 }
 
 /**
- * POST /anthropic/v1/files 上传附件（不设过期时间，会话里的历史附件一直可用）。
- * purpose 为 null 时不传该字段（图片）；purpose 必须排在 file 之前。
+ * POST /anthropic/v1/files 或 POST /v1/files 上传附件（不设过期时间，会话里的历史附件一直可用）。
+ * DeepSeek 的 purpose 为 null 时不传该字段（图片）；purpose 必须排在 file 之前，标准 Anthropic 接口不传 purpose。
  */
 export const uploadFile = async (
   connection: ApiConnection,
@@ -177,26 +274,68 @@ export const uploadFile = async (
   purpose: FilePurpose | null,
   signal?: AbortSignal
 ): Promise<FileObject> => {
-  const form = new FormData()
-  if (purpose) {
-    form.append('purpose', purpose)
+  const styles = styleOrder(connection.baseUrl)
+  let lastError: unknown
+  for (const [index, style] of styles.entries()) {
+    const form = new FormData()
+    if (style === 'deepseek' && purpose) {
+      form.append('purpose', purpose)
+    }
+    form.append('file', file)
+    try {
+      const response = await request(apiUrl(connection.baseUrl, API_ENDPOINTS[style].files), {
+        method: 'POST',
+        headers: anthropicHeaders(connection.apiKey, true, style),
+        body: form,
+        signal,
+      })
+      const body = await readJsonResponse(response, { key: 'apiInvalidResponse' })
+      if (
+        typeof body !== 'object' ||
+        body === null ||
+        typeof (body as FileObject).id !== 'string' ||
+        !(body as FileObject).id
+      ) {
+        throw new ApiError('protocol', { key: 'apiInvalidResponse' })
+      }
+      rememberApiStyle(connection.baseUrl, style)
+      return body as FileObject
+    } catch (error) {
+      if (signal?.aborted) {
+        throw error
+      }
+      lastError = error
+      if (!isEndpointFallback(error) || index === styles.length - 1) {
+        throw error
+      }
+    }
   }
-  form.append('file', file)
-  const response = await request(apiUrl(connection.baseUrl, '/anthropic/v1/files'), {
-    method: 'POST',
-    headers: anthropicHeaders(connection.apiKey, true),
-    body: form,
-    signal,
-  })
-  return (await response.json()) as FileObject
+  throw lastError ?? new ApiError('protocol', { key: 'apiInvalidResponse' })
 }
 
-/** DELETE /anthropic/v1/files/{file_id} */
+/** DELETE /anthropic/v1/files/{file_id} 或 DELETE /v1/files/{file_id} */
 export const deleteFile = async (connection: ApiConnection, fileId: string): Promise<void> => {
-  await request(apiUrl(connection.baseUrl, `/anthropic/v1/files/${encodeURIComponent(fileId)}`), {
-    method: 'DELETE',
-    headers: anthropicHeaders(connection.apiKey, true),
-  })
+  const styles = styleOrder(connection.baseUrl)
+  let lastError: unknown
+  for (const [index, style] of styles.entries()) {
+    try {
+      await request(
+        apiUrl(connection.baseUrl, `${API_ENDPOINTS[style].files}/${encodeURIComponent(fileId)}`),
+        {
+          method: 'DELETE',
+          headers: anthropicHeaders(connection.apiKey, true, style),
+        }
+      )
+      rememberApiStyle(connection.baseUrl, style)
+      return
+    } catch (error) {
+      lastError = error
+      if (!isEndpointFallback(error) || index === styles.length - 1) {
+        throw error
+      }
+    }
+  }
+  throw lastError
 }
 
 const hasFile = (body: CreateMessageRequest) =>
@@ -207,7 +346,50 @@ const hasFile = (body: CreateMessageRequest) =>
   )
 
 /**
- * POST /anthropic/v1/messages（stream: true），逐个产出流式事件，收到 message_stop 时结束。
+ * 标准 Anthropic 接口不接受 DeepSeek 扩展角色与工具块：
+ * 去掉 latest_reminder 角色，assistant 历史只保留正文与思考块。
+ */
+const toAnthropicMessages = (messages: CreateMessageRequest['messages']) => {
+  const result: CreateMessageRequest['messages'] = []
+  for (const message of messages) {
+    if (message.role === 'latest_reminder') {
+      continue
+    }
+    if (message.role === 'assistant') {
+      const content: typeof message.content = []
+      for (const block of message.content) {
+        if (block.type === 'text' || block.type === 'thinking') {
+          content.push(block)
+        }
+      }
+      if (content.length > 0) {
+        result.push({ role: 'assistant', content })
+      }
+      continue
+    }
+    result.push(message)
+  }
+  return result
+}
+
+const buildMessageBody = (style: ApiStyle, body: CreateMessageRequest) => {
+  if (style === 'deepseek') {
+    return { ...body, stream: true }
+  }
+  return {
+    model: body.model,
+    ...(body.system ? { system: body.system } : {}),
+    messages: toAnthropicMessages(body.messages),
+    max_tokens: ANTHROPIC_MAX_TOKENS,
+    ...(body.thinking?.type === 'enabled'
+      ? { thinking: { type: 'enabled' as const, budget_tokens: ANTHROPIC_THINKING_BUDGET } }
+      : {}),
+    stream: true,
+  }
+}
+
+/**
+ * POST /anthropic/v1/messages 或 POST /v1/messages（stream: true），逐个产出流式事件，收到 message_stop 时结束。
  * ping、保活注释与无法解析的内容不产出；中止请求时抛出 signal 的 AbortError。
  */
 export async function* streamMessage(
@@ -215,21 +397,49 @@ export async function* streamMessage(
   body: CreateMessageRequest,
   signal: AbortSignal
 ): AsyncGenerator<MessageStreamEvent> {
-  const response = await request(apiUrl(connection.baseUrl, '/anthropic/v1/messages'), {
-    method: 'POST',
-    headers: {
-      ...anthropicHeaders(connection.apiKey, hasFile(body)),
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify({ ...body, stream: true }),
-    signal,
-  })
-  const contentType = response.headers.get('Content-Type') ?? ''
-  if (!response.body || !contentType.includes('text/event-stream')) {
-    throw await readErrorResponse(response, 'protocol', '')
+  const styles = styleOrder(connection.baseUrl)
+  let stream: ReadableStream<Uint8Array> | null = null
+  let lastError: unknown
+  for (const [index, style] of styles.entries()) {
+    try {
+      const response = await request(apiUrl(connection.baseUrl, API_ENDPOINTS[style].messages), {
+        method: 'POST',
+        headers: {
+          ...anthropicHeaders(connection.apiKey, hasFile(body), style),
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify(buildMessageBody(style, body)),
+        signal,
+      })
+      const contentType = response.headers.get('Content-Type') ?? ''
+      if (response.body && contentType.includes('text/event-stream')) {
+        rememberApiStyle(connection.baseUrl, style)
+        stream = response.body
+        break
+      }
+      const error = await readErrorResponse(response, 'protocol', '')
+      lastError = error
+      if (!isEndpointFallback(error) || index === styles.length - 1) {
+        throw error
+      }
+    } catch (error) {
+      if (signal.aborted) {
+        throw error
+      }
+      if (!(error instanceof ApiError)) {
+        throw error
+      }
+      lastError = error
+      if (!isEndpointFallback(error) || index === styles.length - 1) {
+        throw error
+      }
+    }
   }
-  for await (const { event: eventName, data } of readServerSentEvents(response.body, signal)) {
+  if (!stream) {
+    throw lastError ?? new ApiError('interrupted', '')
+  }
+  for await (const { event: eventName, data } of readServerSentEvents(stream, signal)) {
     let payload: unknown
     try {
       payload = JSON.parse(data)
