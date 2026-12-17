@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { createId } from '../../utils/id.js'
 import type { ApiConnection } from '../api/config.js'
-import { ApiError, streamMessage } from '../api/client.js'
+import { ApiError, generateConversationTitle, streamMessage } from '../api/client.js'
 import type { CreateMessageRequest } from '../api/types.js'
 import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
 import {
@@ -27,6 +27,7 @@ import {
   applyEvent,
   canContinueReply,
   getContextRounds,
+  getReplyText,
   settleReply,
   toRequestMessages,
 } from './reply.js'
@@ -62,6 +63,22 @@ const serverTools = (search: boolean): CreateMessageRequest['tools'] => {
 
 /** 允许自动补标题的请求；手动重命名后取消本轮标题写入，包含主动清空标题的情况。 */
 const titleRequests = new Set<AbortController>()
+
+/** 清理模型生成的标题：取首个非空行，去掉引用、标题前缀与结尾标点 */
+const cleanConversationTitle = (value: string) => {
+  const line = value
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .find(Boolean)
+  return (
+    line
+      ?.replace(/^(?:标题|title)\s*[:：]\s*/i, '')
+      .replace(/^["'“”‘’「」『』《》]+|["'“”‘’「」『』《》]+$/g, '')
+      .replace(/[。.!！?？]+$/g, '')
+      .trim()
+      .slice(0, 80) ?? ''
+  )
+}
 
 type ChatState = {
   ready: boolean
@@ -1045,6 +1062,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   }
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
   let reply = initial
+  let usedConnection: ApiConnection | undefined
+  const replyModel = initial.model ?? getActiveApiModel()
   /** 续写沿用已有耗时，本轮只覆盖最近一次请求的耗时 */
   const baseDurationMs = initial.durationMs ?? 0
   let frame = 0
@@ -1061,6 +1080,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       let preparing = true
       let receivedContent = false
       const connection = getActiveApiConnection()
+      usedConnection = connection
       try {
         const prepared = await prepareFiles(sessionId, request, controller.signal, connection)
         preparing = false
@@ -1081,7 +1101,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const events = streamMessage(
           connection,
           {
-            model: initial.model ?? getActiveApiModel(),
+            model: replyModel,
             system: getAssistantSystemPrompt(getSession(sessionId)?.assistantId),
             messages,
             thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
@@ -1171,7 +1191,6 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       }
     }
   } finally {
-    titleRequests.delete(controller)
     streamFlushes.delete(sessionId)
     cancelAnimationFrame(frame)
     updateReply(sessionId, reply)
@@ -1181,5 +1200,52 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       ),
     }))
     persist(sessionId)
+    // 服务端没有返回标题时（如第三方 Anthropic 兼容接口），回复完成后用模型补生成标题
+    const titleSource = (request.question.content.trim() || getReplyText(reply).trim()).slice(
+      0,
+      2000
+    )
+    const shouldGenerateTitle =
+      reply.status === 'done' &&
+      reply.stopReason !== 'refusal' &&
+      !controller.signal.aborted &&
+      titleRequests.has(controller) &&
+      !get().importingHistory &&
+      !getSession(sessionId)?.title &&
+      titleSource !== ''
+    if (!shouldGenerateTitle) {
+      titleRequests.delete(controller)
+    } else {
+      const epoch = historyEpoch
+      void generateConversationTitle(
+        usedConnection ?? getActiveApiConnection(),
+        replyModel,
+        titleSource,
+        controller.signal
+      )
+        .then((rawTitle) => {
+          const title = cleanConversationTitle(rawTitle)
+          const session = getSession(sessionId)
+          if (
+            !title ||
+            epoch !== historyEpoch ||
+            !titleRequests.has(controller) ||
+            controller.signal.aborted ||
+            get().importingHistory ||
+            !session ||
+            session.title
+          ) {
+            return
+          }
+          updateSession(sessionId, (current) => (current.title ? current : { ...current, title }))
+          persist(sessionId)
+        })
+        .catch(() => {
+          // 标题生成失败不影响回复，会话保持未命名
+        })
+        .finally(() => {
+          titleRequests.delete(controller)
+        })
+    }
   }
 }

@@ -388,35 +388,31 @@ const buildMessageBody = (style: ApiStyle, body: CreateMessageRequest) => {
   }
 }
 
-/**
- * POST /anthropic/v1/messages 或 POST /v1/messages（stream: true），逐个产出流式事件，收到 message_stop 时结束。
- * ping、保活注释与无法解析的内容不产出；中止请求时抛出 signal 的 AbortError。
- */
-export async function* streamMessage(
+/** 打开消息流：按接口风格顺序尝试路径，返回首个 SSE 响应流 */
+const openEventStream = async (
   connection: ApiConnection,
-  body: CreateMessageRequest,
+  buildBody: (style: ApiStyle) => unknown,
+  hasFile: boolean,
   signal: AbortSignal
-): AsyncGenerator<MessageStreamEvent> {
+): Promise<ReadableStream<Uint8Array>> => {
   const styles = styleOrder(connection.baseUrl)
-  let stream: ReadableStream<Uint8Array> | null = null
   let lastError: unknown
   for (const [index, style] of styles.entries()) {
     try {
       const response = await request(apiUrl(connection.baseUrl, API_ENDPOINTS[style].messages), {
         method: 'POST',
         headers: {
-          ...anthropicHeaders(connection.apiKey, hasFile(body), style),
+          ...anthropicHeaders(connection.apiKey, hasFile, style),
           'Content-Type': 'application/json',
           Accept: 'text/event-stream',
         },
-        body: JSON.stringify(buildMessageBody(style, body)),
+        body: JSON.stringify(buildBody(style)),
         signal,
       })
       const contentType = response.headers.get('Content-Type') ?? ''
       if (response.body && contentType.includes('text/event-stream')) {
         rememberApiStyle(connection.baseUrl, style)
-        stream = response.body
-        break
+        return response.body
       }
       const error = await readErrorResponse(response, 'protocol', '')
       lastError = error
@@ -436,9 +432,14 @@ export async function* streamMessage(
       }
     }
   }
-  if (!stream) {
-    throw lastError ?? new ApiError('interrupted', '')
-  }
+  throw lastError ?? new ApiError('interrupted', '')
+}
+
+/** 解析 SSE 流中的协议事件；无法识别的数据静默跳过，流在 message_stop 前结束按中断处理。 */
+async function* readMessageEvents(
+  stream: ReadableStream<Uint8Array>,
+  signal: AbortSignal
+): AsyncGenerator<MessageStreamEvent> {
   for await (const { event: eventName, data } of readServerSentEvents(stream, signal)) {
     let payload: unknown
     try {
@@ -465,4 +466,59 @@ export async function* streamMessage(
   }
   // 服务端没有提供错误内容时保持为空，不推测断流原因。
   throw new ApiError('interrupted', '')
+}
+
+/**
+ * POST /anthropic/v1/messages 或 POST /v1/messages（stream: true），逐个产出流式事件，收到 message_stop 时结束。
+ * ping、保活注释与无法解析的内容不产出；中止请求时抛出 signal 的 AbortError。
+ */
+export async function* streamMessage(
+  connection: ApiConnection,
+  body: CreateMessageRequest,
+  signal: AbortSignal
+): AsyncGenerator<MessageStreamEvent> {
+  const stream = await openEventStream(
+    connection,
+    (style) => buildMessageBody(style, body),
+    hasFile(body),
+    signal
+  )
+  yield* readMessageEvents(stream, signal)
+}
+
+/** 第三方接口没有服务端标题时，用模型根据首条消息生成标题 */
+const TITLE_SYSTEM_PROMPT =
+  '你是一个对话标题生成助手。根据用户的第一条消息生成一个简短、准确的对话标题，使用与用户消息相同的语言，不超过 16 个字，不要使用引号、书名号、句号或解释，只输出标题本身。'
+
+/** 生成对话标题：使用标准 Messages 请求，兼容 DeepSeek 与第三方 Anthropic 兼容接口 */
+export const generateConversationTitle = async (
+  connection: ApiConnection,
+  model: string,
+  question: string,
+  signal: AbortSignal
+): Promise<string> => {
+  const stream = await openEventStream(
+    connection,
+    () => ({
+      model,
+      system: TITLE_SYSTEM_PROMPT,
+      messages: [{ role: 'user', content: question }],
+      max_tokens: 128,
+      stream: true,
+    }),
+    false,
+    signal
+  )
+  let title = ''
+  for await (const event of readMessageEvents(stream, signal)) {
+    if (event.type === 'content_block_start' && event.content_block.type === 'text') {
+      title += event.content_block.text
+    } else if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
+      title += event.delta.text
+    }
+    if (event.type === 'message_stop') {
+      break
+    }
+  }
+  return title
 }
