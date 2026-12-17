@@ -186,6 +186,7 @@ const ApiConfigForm = ({
   })
   const [currentModel, setCurrentModel] = useState(() => config?.model ?? DEFAULT_MODEL)
   const [availableModels, setAvailableModels] = useState<string[]>([])
+  const [modelFilter, setModelFilter] = useState('')
   const [modelInput, setModelInput] = useState('')
   const [error, setError] = useState<TranslationKey | null>(null)
   const [failure, setFailure] = useState<FormFailure | null>(null)
@@ -235,6 +236,11 @@ const ApiConfigForm = ({
     setFailure(null)
   }
 
+  const filterQuery = modelFilter.trim().toLowerCase()
+  const filteredAvailableModels = filterQuery
+    ? availableModels.filter((id) => id.toLowerCase().includes(filterQuery))
+    : availableModels
+
   const toggleModel = (id: string) => {
     if (configuredModels.includes(id)) {
       removeModel(id)
@@ -282,6 +288,7 @@ const ApiConfigForm = ({
       const list = await fetchModels({ baseUrl: normalizedBaseUrl, apiKey: key })
       const ids = list.map((item) => item.id)
       setAvailableModels(ids)
+      setModelFilter('')
       setModelStatus(
         ids.length > 0 ? t('apiConfigModelsFetched', { count: ids.length }) : t('apiConfigNoModels')
       )
@@ -523,17 +530,36 @@ const ApiConfigForm = ({
               aria-label={t('apiConfigFetchedModels')}
             >
               <span className={styles.fetchedModelsHint}>{t('apiConfigFetchedModelsHint')}</span>
+              <input
+                className={styles.modelFilterInput}
+                value={modelFilter}
+                placeholder={t('apiConfigFilterModelsPlaceholder')}
+                aria-label={t('apiConfigFilterModelsPlaceholder')}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => setModelFilter(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                    event.preventDefault()
+                    event.stopPropagation()
+                  }
+                }}
+              />
               <div className={styles.fetchedModelList}>
-                {availableModels.map((id) => (
-                  <label key={id} className={styles.fetchedModelItem}>
-                    <input
-                      type="checkbox"
-                      checked={configuredModels.includes(id)}
-                      onChange={() => toggleModel(id)}
-                    />
-                    <span className={styles.fetchedModelName}>{id}</span>
-                  </label>
-                ))}
+                {filteredAvailableModels.length > 0 ? (
+                  filteredAvailableModels.map((id) => (
+                    <label key={id} className={styles.fetchedModelItem}>
+                      <input
+                        type="checkbox"
+                        checked={configuredModels.includes(id)}
+                        onChange={() => toggleModel(id)}
+                      />
+                      <span className={styles.fetchedModelName}>{id}</span>
+                    </label>
+                  ))
+                ) : (
+                  <span className={styles.fetchedModelsHint}>{t('apiConfigNoMatchingModels')}</span>
+                )}
               </div>
             </div>
           ) : null}

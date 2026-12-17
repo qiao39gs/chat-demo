@@ -64,6 +64,7 @@ declare const styles: {
   readonly modelFetchRow: string
   readonly fetchedModels: string
   readonly fetchedModelsHint: string
+  readonly modelFilterInput: string
   readonly fetchedModelList: string
   readonly fetchedModelItem: string
   readonly fetchedModelName: string

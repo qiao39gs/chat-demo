@@ -154,6 +154,8 @@ export const en = {
   apiConfigModelsSummary: '{model} and {count} models in total',
   apiConfigFetchedModels: 'Fetched models',
   apiConfigFetchedModelsHint: 'Check the models to add. Multiple selection is supported.',
+  apiConfigFilterModelsPlaceholder: 'Search models',
+  apiConfigNoMatchingModels: 'No matching models',
   apiConfigFetchModels: 'Fetch models',
   apiConfigFetchingModels: 'Fetching...',
   apiConfigModelsFetched: 'Fetched {count} models',

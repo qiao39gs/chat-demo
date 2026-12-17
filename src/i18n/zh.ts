@@ -145,6 +145,8 @@ export const zh = {
   apiConfigModelsSummary: '{model} 等 {count} 个模型',
   apiConfigFetchedModels: '获取到的模型',
   apiConfigFetchedModelsHint: '勾选要添加的模型，可同时选择多个',
+  apiConfigFilterModelsPlaceholder: '搜索模型',
+  apiConfigNoMatchingModels: '没有匹配的模型',
   apiConfigFetchModels: '获取模型',
   apiConfigFetchingModels: '获取中...',
   apiConfigModelsFetched: '已获取 {count} 个模型',
