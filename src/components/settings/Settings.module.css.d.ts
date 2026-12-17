@@ -56,6 +56,17 @@ declare const styles: {
   readonly fieldHint: string
   readonly modelRow: string
   readonly modelSelect: string
+  readonly modelTags: string
+  readonly modelTag: string
+  readonly modelTagActive: string
+  readonly modelTagName: string
+  readonly modelTagRemove: string
+  readonly modelFetchRow: string
+  readonly fetchedModels: string
+  readonly fetchedModelsHint: string
+  readonly fetchedModelList: string
+  readonly fetchedModelItem: string
+  readonly fetchedModelName: string
   readonly cellButton: string
   readonly importConfirm: string
   readonly importConfirmText: string

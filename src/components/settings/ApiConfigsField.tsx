@@ -20,8 +20,13 @@ import { useTranslate, type TranslationKey } from '../../i18n/index.js'
 import { Button } from '../base/Button.js'
 import { IconButton } from '../base/IconButton.js'
 import { Modal } from '../base/Modal.js'
-import { Select } from '../base/Select.js'
-import { IconEditOutline16, IconPlusOutline16, IconTrashOutline16 } from '../base/icons.js'
+import {
+  IconCheckOutline16,
+  IconCloseOutline16,
+  IconEditOutline16,
+  IconPlusOutline16,
+  IconTrashOutline16,
+} from '../base/icons.js'
 import { showToast } from '../base/toastState.js'
 import styles from './Settings.module.css'
 
@@ -59,6 +64,7 @@ export const ApiConfigsSetting = () => {
         <div className={styles.configList}>
           {configs.map((config) => {
             const active = config.id === activeId
+            const models = Array.from(new Set([config.model, ...config.models]))
             return (
               <div
                 key={config.id}
@@ -79,7 +85,14 @@ export const ApiConfigsSetting = () => {
                         <span className={styles.configBadge}>{t('apiConfigActive')}</span>
                       ) : null}
                     </span>
-                    <span className={styles.configMeta}>{config.model}</span>
+                    <span className={styles.configMeta}>
+                      {models.length > 1
+                        ? t('apiConfigModelsSummary', {
+                            model: config.model,
+                            count: models.length,
+                          })
+                        : config.model}
+                    </span>
                     <span className={styles.configMeta}>{config.baseUrl}</span>
                     <span className={styles.configMeta}>{maskApiKey(config.apiKey)}</span>
                   </span>
@@ -112,6 +125,13 @@ export const ApiConfigsSetting = () => {
     </div>
   )
 }
+
+/** 解析手动输入的模型 ID，支持逗号、分号、空白与换行分隔 */
+const parseModelInput = (value: string) =>
+  value
+    .split(/[\s,，;；]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
 
 /** 校验并规范化用户填写的 API 地址；只接受 http(s)，且不带查询和锚点 */
 const parseBaseUrl = (value: string): string | null => {
@@ -152,14 +172,76 @@ const ApiConfigForm = ({
     () => config?.baseUrl ?? normalizeApiBaseUrl(DEFAULT_API_BASE_URL)
   )
   const [apiKey, setApiKey] = useState('')
-  const [model, setModel] = useState(() => config?.model ?? DEFAULT_MODEL)
-  const [models, setModels] = useState(() => config?.models ?? [])
+  const [configuredModels, setConfiguredModels] = useState(() => {
+    const seen = new Set<string>()
+    const result: string[] = []
+    for (const value of [config?.model ?? DEFAULT_MODEL, ...(config?.models ?? [])]) {
+      const id = value.trim()
+      if (id && !seen.has(id)) {
+        seen.add(id)
+        result.push(id)
+      }
+    }
+    return result
+  })
+  const [currentModel, setCurrentModel] = useState(() => config?.model ?? DEFAULT_MODEL)
+  const [availableModels, setAvailableModels] = useState<string[]>([])
+  const [modelInput, setModelInput] = useState('')
   const [error, setError] = useState<TranslationKey | null>(null)
   const [failure, setFailure] = useState<FormFailure | null>(null)
   const [verifying, setVerifying] = useState(false)
   const [fetchingModels, setFetchingModels] = useState(false)
   const [modelStatus, setModelStatus] = useState<string | null>(null)
   const [modelError, setModelError] = useState<string | null>(null)
+
+  const addModels = (values: readonly string[]) => {
+    const next = [...configuredModels]
+    const seen = new Set(next)
+    for (const value of values) {
+      const id = value.trim()
+      if (id && !seen.has(id)) {
+        seen.add(id)
+        next.push(id)
+      }
+    }
+    if (next.length === configuredModels.length) {
+      return
+    }
+    setConfiguredModels(next)
+    if (!currentModel || !next.includes(currentModel)) {
+      setCurrentModel(next[0])
+    }
+    setError(null)
+    setFailure(null)
+  }
+
+  const addPendingModels = () => {
+    const values = parseModelInput(modelInput)
+    if (values.length === 0) {
+      return
+    }
+    addModels(values)
+    setModelInput('')
+    setModelError(null)
+  }
+
+  const removeModel = (id: string) => {
+    const next = configuredModels.filter((item) => item !== id)
+    setConfiguredModels(next)
+    if (currentModel === id) {
+      setCurrentModel(next[0] ?? '')
+    }
+    setError(null)
+    setFailure(null)
+  }
+
+  const toggleModel = (id: string) => {
+    if (configuredModels.includes(id)) {
+      removeModel(id)
+    } else {
+      addModels([id])
+    }
+  }
 
   const describeFailure = (cause: unknown): string => {
     switch (classifyApiError(cause)) {
@@ -199,10 +281,7 @@ const ApiConfigForm = ({
     try {
       const list = await fetchModels({ baseUrl: normalizedBaseUrl, apiKey: key })
       const ids = list.map((item) => item.id)
-      setModels(ids)
-      if (!model.trim() && ids[0]) {
-        setModel(ids[0])
-      }
+      setAvailableModels(ids)
       setModelStatus(
         ids.length > 0 ? t('apiConfigModelsFetched', { count: ids.length }) : t('apiConfigNoModels')
       )
@@ -232,11 +311,19 @@ const ApiConfigForm = ({
       setError('apiConfigKeyRequired')
       return
     }
-    const trimmedModel = model.trim()
-    if (!trimmedModel) {
+    const submittedModels = [...configuredModels]
+    for (const id of parseModelInput(modelInput)) {
+      if (!submittedModels.includes(id)) {
+        submittedModels.push(id)
+      }
+    }
+    if (submittedModels.length === 0) {
       setError('apiConfigModelRequired')
       return
     }
+    const submittedModel = submittedModels.includes(currentModel.trim())
+      ? currentModel.trim()
+      : submittedModels[0]
     const connection: ApiConnection = { baseUrl: normalizedBaseUrl, apiKey: key }
     setError(null)
     setFailure(null)
@@ -247,11 +334,16 @@ const ApiConfigForm = ({
         updateApiConfig(config.id, {
           name: trimmedName,
           ...connection,
-          model: trimmedModel,
-          models,
+          model: submittedModel,
+          models: submittedModels,
         })
       } else {
-        addApiConfig({ name: trimmedName, ...connection, model: trimmedModel, models })
+        addApiConfig({
+          name: trimmedName,
+          ...connection,
+          model: submittedModel,
+          models: submittedModels,
+        })
       }
       showToast({ key: 'apiConfigSaved' })
       onClose()
@@ -349,19 +441,66 @@ const ApiConfigForm = ({
           <div className={styles.modelRow}>
             <input
               className={styles.input}
-              value={model}
-              placeholder={DEFAULT_MODEL}
+              value={modelInput}
+              placeholder={t('apiConfigModelInputPlaceholder')}
               aria-label={t('apiConfigModel')}
               autoComplete="off"
               spellCheck={false}
               onChange={(event) => {
                 setError(null)
                 setFailure(null)
-                setModelStatus(null)
                 setModelError(null)
-                setModel(event.target.value)
+                setModelInput(event.target.value)
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  addPendingModels()
+                }
               }}
             />
+            <Button
+              variant="outlined"
+              size="m"
+              className={styles.cellButton}
+              disabled={!modelInput.trim() || verifying}
+              onClick={addPendingModels}
+            >
+              {t('apiConfigAddModel')}
+            </Button>
+          </div>
+          {configuredModels.length > 0 ? (
+            <div className={styles.modelTags}>
+              {configuredModels.map((id) => {
+                const active = id === currentModel
+                return (
+                  <span key={id} className={clsx(styles.modelTag, active && styles.modelTagActive)}>
+                    <button
+                      type="button"
+                      className={styles.modelTagName}
+                      aria-pressed={active}
+                      title={t('apiConfigSetActiveModel')}
+                      onClick={() => setCurrentModel(id)}
+                    >
+                      {active ? <IconCheckOutline16 /> : null}
+                      <span>{id}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.modelTagRemove}
+                      aria-label={t('apiConfigRemoveModel', { model: id })}
+                      onClick={() => removeModel(id)}
+                    >
+                      <IconCloseOutline16 />
+                    </button>
+                  </span>
+                )
+              })}
+            </div>
+          ) : null}
+          <span className={styles.fieldHint}>{t('apiConfigModelHint')}</span>
+          <div className={styles.modelFetchRow}>
             <Button
               variant="outlined"
               size="m"
@@ -371,27 +510,32 @@ const ApiConfigForm = ({
             >
               {t(fetchingModels ? 'apiConfigFetchingModels' : 'apiConfigFetchModels')}
             </Button>
+            {modelError ? (
+              <span className={styles.error}>{modelError}</span>
+            ) : modelStatus ? (
+              <span className={styles.fieldHint}>{modelStatus}</span>
+            ) : null}
           </div>
-          <span className={styles.fieldHint}>{t('apiConfigModelHint')}</span>
-          {models.length > 0 ? (
-            <Select
-              ariaLabel={t('apiConfigSelectFetchedModel')}
-              className={styles.modelSelect}
-              value={models.includes(model.trim()) ? model.trim() : ''}
-              placeholder={t('apiConfigSelectFetchedModel')}
-              options={models.map((id) => ({ value: id, label: id }))}
-              disabled={fetchingModels}
-              onChange={(value) => {
-                setError(null)
-                setFailure(null)
-                setModel(value)
-              }}
-            />
-          ) : null}
-          {modelError ? (
-            <span className={styles.error}>{modelError}</span>
-          ) : modelStatus ? (
-            <span className={styles.fieldHint}>{modelStatus}</span>
+          {availableModels.length > 0 ? (
+            <div
+              className={styles.fetchedModels}
+              role="group"
+              aria-label={t('apiConfigFetchedModels')}
+            >
+              <span className={styles.fetchedModelsHint}>{t('apiConfigFetchedModelsHint')}</span>
+              <div className={styles.fetchedModelList}>
+                {availableModels.map((id) => (
+                  <label key={id} className={styles.fetchedModelItem}>
+                    <input
+                      type="checkbox"
+                      checked={configuredModels.includes(id)}
+                      onChange={() => toggleModel(id)}
+                    />
+                    <span className={styles.fetchedModelName}>{id}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
           ) : null}
         </div>
         {error ? <div className={styles.error}>{t(error)}</div> : null}
